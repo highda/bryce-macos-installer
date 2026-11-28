@@ -8,7 +8,7 @@ No Rosetta, Docker, Wine install or Terminal needed.</p>
 <p align="center"><img src="docs/screenshots/bryce.png" width="720" alt="Bryce 3D running in its Mac window"></p>
 
 * **Fast renders.** A scene that takes 4½ minutes in other setups renders in about 17 seconds (see [Speed](#speed)).
-* **Sharp, scaled-up interface.** Bryce's 640 × 480 workspace is enlarged to fit your screen without blurring, or shown in full screen.
+* **As much room as your Mac offers.** Bryce gets a screen as large as your Mac's, at the interface size you choose, enlarged without blurring.
 * **Feels like a Mac app.** Shared clipboard, your scenes in `Documents › Bryce`, settings in the app menu.
 * **Your CD, your serial.** Nothing from Bryce is included. The app installs Bryce from your own CD on the first start.
 
@@ -68,9 +68,14 @@ Some Bryce boxes came with extra discs: the Bryce 2 accessories CD, the Bryce 4 
 
 Text copied on the Mac can be pasted in Bryce, and the other way round.
 
-### Full screen
+### Workspace and full screen
 
-Use the green window button or **View › Enter Full Screen** (⌃⌘F). Bryce is enlarged to fill the screen while keeping its 4:3 shape, with black bars at the sides on wide screens. Window sizes that don't fit your screen open in full screen automatically.
+Bryce's window fills your Mac's screen (below the menu bar), and Bryce gets as much room as that offers at your **interface size** (Settings). How Bryce uses it is up to Bryce, as on a PC with a big monitor:
+
+* Bryce's **interface max/min** button switches between palettes hugging the document in the middle and palettes at the edges of the screen.
+* **File › Document Setup** sets the document size, which is also the size of your renders. Larger documents use more of the screen; documents larger than the screen go past its edges, as they always did in Bryce.
+
+The size is set when Bryce starts, so after moving to another display, restart Bryce. The green window button or **View › Enter Full Screen** (⌃⌘F) enlarges the window a little further to the whole screen.
 
 ### Bryce's hidden menus and palettes
 
@@ -86,7 +91,7 @@ Open **Bryce › Settings…** in the menu bar. To open them before Bryce starts
 
 <img src="docs/screenshots/settings.png" width="420" alt="Bryce settings">
 
-* **Window size:** automatic (as large as fits your screen) or a fixed size up to at least 2×.
+* **Interface size:** how large Bryce's pixels appear (1×, 1.5×, 2×, …). A larger interface leaves Bryce less room; each choice shows the resulting Bryce screen. Automatic picks the largest size that still gives Bryce at least 800 × 600.
 * **Crisp pixels:** enlarges Bryce without blurring (on by default).
 * **Keyboard layout** and **⌘ Command acts as Ctrl**.
 * **Content CDs:** add or remove extra Bryce discs.
@@ -98,7 +103,7 @@ Open **Bryce › Settings…** in the menu bar. To open them before Bryce starts
 
   None of these touch your scenes in Documents › Bryce.
 
-Window size, keyboard and maintenance changes apply the next time Bryce starts; the settings window offers to restart it.
+Interface size, keyboard and maintenance changes apply the next time Bryce starts; the settings window offers to restart it.
 
 ## Good to know
 
@@ -131,7 +136,8 @@ Rosetta 2 handles x87 about 40× slower than modern code. This app doesn't use R
 
 ```
 Bryce.app  (Swift, Apple Virtualization framework, native window,
- │          640 × 480 display enlarged with nearest-neighbour filtering)
+ │          VM display sized to the Mac screen ÷ interface size at start,
+ │          enlarged with nearest-neighbour filtering)
  └ small Linux VM (Ubuntu 24.04, ARM64; read-only system disk)
     ├ Xorg + Openbox
     ├ Hangover Wine (ARM64) + FEX translating Bryce's 32-bit x86 code

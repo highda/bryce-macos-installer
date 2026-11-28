@@ -7,7 +7,7 @@ import SwiftUI
 enum Prefs {
     static let d = UserDefaults(suiteName: "local.bryce3d.vm")!
 
-    /// Window size as a multiple of 640x480 (points); nil = automatic.
+    /// Interface size (points per Bryce pixel); nil = automatic.
     static var scale: Double? {
         get { let v = d.double(forKey: "Scale"); return v > 0 ? v : nil }
         set { if let v = newValue { d.set(v, forKey: "Scale") } else { d.removeObject(forKey: "Scale") } }
@@ -67,22 +67,22 @@ struct SettingsView: View {
     private var choices: [CGFloat] { Display.scaleChoices(screen: NSScreen.main) }
     private func label(_ s: CGFloat) -> String {
         let n = s == s.rounded() ? String(format: "%.0f", s) : String(format: "%.1f", s)
-        let fits = Display.fitsInWindow(s, screen: NSScreen.main)
-        return "\(n)×  (\(Int(640 * s)) × \(Int(480 * s)))" + (fits ? "" : "  · full screen")
+        let b = Display.bryceScreen(scale: s, screen: NSScreen.main)
+        return "\(n)×  (Bryce screen \(b.w) × \(b.h))"
     }
 
     var body: some View {
       VStack(spacing: 0) {
         Form {
             Section("Display") {
-                Picker("Window size", selection: $scale) {
+                Picker("Interface size", selection: $scale) {
                     Text("Automatic – \(label(autoScale))").tag(0.0)
                     ForEach(choices, id: \.self) { s in Text(label(s)).tag(Double(s)) }
                 }
                 .onChange(of: scale) { _, v in Prefs.scale = v > 0 ? v : nil }
                 Toggle("Crisp pixels", isOn: $crisp)
                     .onChange(of: crisp) { _, v in Prefs.crisp = v }
-                Text("Bryce draws 640 × 480. Crisp pixels enlarges it without blurring.")
+                Text("Bryce gets the whole screen: a larger interface leaves less room. Use Bryce's interface max/min button and File › Document Setup to fill it. Crisp pixels enlarges without blurring.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Keyboard") {

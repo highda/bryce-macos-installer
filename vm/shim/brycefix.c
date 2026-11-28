@@ -40,6 +40,11 @@ static GetProcAddress_t real_GetProcAddress;
 static HMODULE self;
 static FILE *logf;
 
+/* Import table entries to replace: real function -> ours. */
+struct hook { void **real; void *mine; };
+static struct hook hooks[24];
+static int nhooks;
+
 static void logmsg(const char *fmt, ...)
 {
     va_list ap;
@@ -183,11 +188,242 @@ static FARPROC WINAPI my_GetProcAddress(HMODULE m, LPCSTR name)
 {
     FARPROC p = real_GetProcAddress(m, name);
     if ((ULONG_PTR)name > 0xffff && p) {
-        if (p == (FARPROC)real_BitBlt) return (FARPROC)my_BitBlt;
-        if (p == (FARPROC)real_StretchBlt) return (FARPROC)my_StretchBlt;
+        int h;
+        for (h = 0; h < nhooks; h++)
+            if (p == (FARPROC)*hooks[h].real && hooks[h].real != (void **)&real_GetProcAddress) return (FARPROC)hooks[h].mine;
     }
     return p;
 }
+
+/* ---- Measuring (only when BRYCEFIX_LOG is set) -------------------------------
+ * Records the screen-size questions Bryce asks and where it puts its top-level
+ * windows: each distinct call/result once when first seen, and at exit how
+ * often and until when it was repeated. Used to plan larger workspaces. */
+typedef int (WINAPI *GetSystemMetrics_t)(int);
+typedef BOOL (WINAPI *SystemParametersInfoA_t)(UINT, UINT, PVOID, UINT);
+typedef int (WINAPI *GetDeviceCaps_t)(HDC, int);
+typedef BOOL (WINAPI *GetRect_t)(HWND, LPRECT);
+typedef BOOL (WINAPI *EnumDisplaySettingsA_t)(LPCSTR, DWORD, DEVMODEA *);
+typedef BOOL (WINAPI *GetMonitorInfoA_t)(HMONITOR, LPMONITORINFO);
+typedef HWND (WINAPI *CreateWindowExA_t)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+typedef BOOL (WINAPI *SetWindowPos_t)(HWND, HWND, int, int, int, int, UINT);
+typedef BOOL (WINAPI *MoveWindow_t)(HWND, int, int, int, int, BOOL);
+
+static GetSystemMetrics_t real_GetSystemMetrics;
+static SystemParametersInfoA_t real_SystemParametersInfoA;
+static GetDeviceCaps_t real_GetDeviceCaps;
+static GetRect_t real_GetWindowRect, real_GetClientRect;
+static EnumDisplaySettingsA_t real_EnumDisplaySettingsA;
+static GetMonitorInfoA_t real_GetMonitorInfoA;
+static CreateWindowExA_t real_CreateWindowExA;
+static SetWindowPos_t real_SetWindowPos;
+static MoveWindow_t real_MoveWindow;
+
+#define MAX_SEEN 512
+struct seen { char key[120]; DWORD first, last, count; };
+static struct seen seen[MAX_SEEN];
+static int nseen;
+static DWORD t0;
+static CRITICAL_SECTION seen_lock;
+
+static void note(const char *fmt, ...)
+{
+    char key[120];
+    va_list ap;
+    DWORD now = GetTickCount() - t0;
+    int i;
+    va_start(ap, fmt);
+    vsnprintf(key, sizeof(key), fmt, ap);
+    va_end(ap);
+    EnterCriticalSection(&seen_lock);
+    for (i = 0; i < nseen && strcmp(seen[i].key, key); i++) ;
+    if (i == nseen && nseen < MAX_SEEN) {
+        strcpy(seen[nseen].key, key);
+        seen[nseen].first = now;
+        seen[nseen].count = 0;
+        nseen++;
+        logmsg("%6lu ms  %s\n", now, key);
+    }
+    if (i < nseen) { seen[i].last = now; seen[i].count++; }
+    LeaveCriticalSection(&seen_lock);
+}
+
+/* Every 5 s, the summary is rewritten to <log>.summary (Bryce may be stopped
+ * without a normal exit). */
+static char summary_path[MAX_PATH];
+static DWORD WINAPI summary_thread(LPVOID unused)
+{
+    for (;;) {
+        FILE *f;
+        int i;
+        Sleep(5000);
+        f = fopen(summary_path, "w");
+        if (!f) continue;
+        EnterCriticalSection(&seen_lock);
+        fprintf(f, "calls  first_ms  last_ms  call\n");
+        for (i = 0; i < nseen; i++)
+            fprintf(f, "%6lu  %6lu  %6lu  %s\n", seen[i].count, seen[i].first, seen[i].last, seen[i].key);
+        LeaveCriticalSection(&seen_lock);
+        fclose(f);
+    }
+    return 0;
+}
+
+static void dump_seen(void)
+{
+    int i;
+    logmsg("---- summary: calls, first ms, last ms ----\n");
+    for (i = 0; i < nseen; i++)
+        logmsg("%6lu  %6lu  %6lu  %s\n", seen[i].count, seen[i].first, seen[i].last, seen[i].key);
+}
+
+static const char *title(HWND w)
+{
+    static char t[48];
+    t[0] = 0;
+    if (w) GetWindowTextA(w, t, sizeof(t));
+    return t;
+}
+
+static BOOL top_level(HWND w) { return w && !(GetWindowLongA(w, GWL_STYLE) & WS_CHILD); }
+
+static int WINAPI my_GetSystemMetrics(int i)
+{
+    int r = real_GetSystemMetrics(i);
+    note("GetSystemMetrics(%d) = %d", i, r);
+    return r;
+}
+
+static BOOL WINAPI my_SystemParametersInfoA(UINT a, UINT b, PVOID p, UINT f)
+{
+    BOOL r = real_SystemParametersInfoA(a, b, p, f);
+    if (a == SPI_GETWORKAREA && r && p) {
+        RECT *rc = (RECT *)p;
+        note("SystemParametersInfo(GETWORKAREA) = %ld,%ld-%ld,%ld", rc->left, rc->top, rc->right, rc->bottom);
+    } else {
+        note("SystemParametersInfo(%u)", a);
+    }
+    return r;
+}
+
+static int WINAPI my_GetDeviceCaps(HDC h, int i)
+{
+    int r = real_GetDeviceCaps(h, i);
+    if (i == HORZRES || i == VERTRES || i == DESKTOPHORZRES || i == DESKTOPVERTRES || i == BITSPIXEL)
+        note("GetDeviceCaps(%d) = %d", i, r);
+    return r;
+}
+
+static BOOL WINAPI my_GetWindowRect(HWND w, LPRECT rc)
+{
+    BOOL r = real_GetWindowRect(w, rc);
+    if (r && w == GetDesktopWindow())
+        note("GetWindowRect(desktop) = %ld,%ld-%ld,%ld", rc->left, rc->top, rc->right, rc->bottom);
+    return r;
+}
+
+static BOOL WINAPI my_GetClientRect(HWND w, LPRECT rc)
+{
+    BOOL r = real_GetClientRect(w, rc);
+    if (r && w == GetDesktopWindow())
+        note("GetClientRect(desktop) = %ld,%ld-%ld,%ld", rc->left, rc->top, rc->right, rc->bottom);
+    return r;
+}
+
+static BOOL WINAPI my_EnumDisplaySettingsA(LPCSTR dev, DWORD mode, DEVMODEA *dm)
+{
+    BOOL r = real_EnumDisplaySettingsA(dev, mode, dm);
+    note("EnumDisplaySettings(%ld) = %d %lux%lu", (long)mode, r, r ? dm->dmPelsWidth : 0, r ? dm->dmPelsHeight : 0);
+    return r;
+}
+
+static BOOL WINAPI my_GetMonitorInfoA(HMONITOR m, LPMONITORINFO mi)
+{
+    BOOL r = real_GetMonitorInfoA(m, mi);
+    if (r) note("GetMonitorInfo = monitor %ld,%ld-%ld,%ld work %ld,%ld-%ld,%ld",
+                mi->rcMonitor.left, mi->rcMonitor.top, mi->rcMonitor.right, mi->rcMonitor.bottom,
+                mi->rcWork.left, mi->rcWork.top, mi->rcWork.right, mi->rcWork.bottom);
+    return r;
+}
+
+/* ---- Title bars ----------------------------------------------------------------
+ * Bryce's main window can have a standard Windows title bar (Bryce 2; Bryce 3D
+ * and 4 in "interface max" mode). With no taskbar there is nothing to bring a
+ * minimised window back, and moving or resizing the main window breaks Bryce's
+ * layout. So: no minimise for any window, and no maximise, restore, move or
+ * size for the main (unowned) window; their title-bar buttons are removed.
+ * Dialogs can still be moved; Close works as before. */
+static const char guard_prop[] = "brycefix.proc";
+
+static BOOL is_main(HWND w) { return GetWindow(w, GW_OWNER) == NULL; }
+
+static DWORD without_boxes(HWND w, DWORD style)
+{
+    style &= ~WS_MINIMIZEBOX;
+    if (is_main(w)) style &= ~WS_MAXIMIZEBOX;
+    return style;
+}
+
+static LRESULT CALLBACK guard_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    WNDPROC old = (WNDPROC)GetPropA(w, guard_prop);
+    if (msg == WM_SYSCOMMAND) {
+        UINT cmd = wp & 0xFFF0;
+        if (cmd == SC_MINIMIZE) return 0;
+        if (is_main(w) && (cmd == SC_MAXIMIZE || cmd == SC_RESTORE || cmd == SC_MOVE || cmd == SC_SIZE)) return 0;
+    } else if (msg == WM_STYLECHANGING && wp == (WPARAM)GWL_STYLE && lp) {
+        STYLESTRUCT *ss = (STYLESTRUCT *)lp;
+        ss->styleNew = without_boxes(w, ss->styleNew);
+    } else if (msg == WM_NCDESTROY) {
+        RemovePropA(w, guard_prop);
+        if (old) SetWindowLongPtrA(w, GWLP_WNDPROC, (LONG_PTR)old);
+    }
+    return old ? CallWindowProcA(old, w, msg, wp, lp) : DefWindowProcA(w, msg, wp, lp);
+}
+
+static void guard_window(HWND w)
+{
+    LONG_PTR old;
+    DWORD style;
+    if (!w || GetPropA(w, guard_prop)) return;
+    old = SetWindowLongPtrA(w, GWLP_WNDPROC, (LONG_PTR)guard_proc);
+    if (!old) return;
+    SetPropA(w, guard_prop, (HANDLE)old);
+    style = GetWindowLongA(w, GWL_STYLE);
+    if (without_boxes(w, style) != style) {
+        SetWindowLongA(w, GWL_STYLE, without_boxes(w, style));
+        real_SetWindowPos(w, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+static HWND WINAPI my_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR name, DWORD style, int x, int y, int cx, int cy,
+                                      HWND parent, HMENU menu, HINSTANCE inst, LPVOID param)
+{
+    HWND w = real_CreateWindowExA(ex, cls, name, style, x, y, cx, cy, parent, menu, inst, param);
+    if (!(style & WS_CHILD)) {
+        if (logf) note("CreateWindow \"%s\" style %08lx at %d,%d %dx%d", (ULONG_PTR)name > 0xffff ? name : "", style, x, y, cx, cy);
+        guard_window(w);
+    }
+    return w;
+}
+
+static BOOL WINAPI my_SetWindowPos(HWND w, HWND after, int x, int y, int cx, int cy, UINT f)
+{
+    if (logf && top_level(w)) {
+        if (!(f & SWP_NOMOVE)) note("SetWindowPos \"%s\" move %d,%d", title(w), x, y);
+        if (!(f & SWP_NOSIZE)) note("SetWindowPos \"%s\" size %dx%d", title(w), cx, cy);
+    }
+    return real_SetWindowPos(w, after, x, y, cx, cy, f);
+}
+
+static BOOL WINAPI my_MoveWindow(HWND w, int x, int y, int cx, int cy, BOOL repaint)
+{
+    if (logf && top_level(w)) note("MoveWindow \"%s\" %d,%d %dx%d", title(w), x, y, cx, cy);
+    return real_MoveWindow(w, x, y, cx, cy, repaint);
+}
+
+
+static void add_hook(void **real, void *mine) { if (*real && nhooks < 24) { hooks[nhooks].real = real; hooks[nhooks].mine = mine; nhooks++; } }
 
 /* Wine's own DLLs (and anything else in the Windows folder) are left alone:
  * only Bryce, its DLLs and plug-ins are patched. */
@@ -222,13 +458,9 @@ static void patch_module(HMODULE mod)
         for (; thunk->u1.Function; thunk++) {
             void **slot = (void **)&thunk->u1.Function;
             void *repl = NULL;
-            if (*slot == (void *)real_BitBlt) repl = (void *)my_BitBlt;
-            else if (*slot == (void *)real_StretchBlt) repl = (void *)my_StretchBlt;
-            else if (*slot == (void *)real_LoadLibraryA) repl = (void *)my_LoadLibraryA;
-            else if (*slot == (void *)real_LoadLibraryW) repl = (void *)my_LoadLibraryW;
-            else if (*slot == (void *)real_LoadLibraryExA) repl = (void *)my_LoadLibraryExA;
-            else if (*slot == (void *)real_LoadLibraryExW) repl = (void *)my_LoadLibraryExW;
-            else if (*slot == (void *)real_GetProcAddress) repl = (void *)my_GetProcAddress;
+            int h;
+            for (h = 0; h < nhooks && !repl; h++)
+                if (*slot == *hooks[h].real) repl = hooks[h].mine;
             if (repl) {
                 DWORD prot;
                 if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &prot)) {
@@ -281,8 +513,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         self = inst;
         DisableThreadLibraryCalls(inst);
         if (!is_bryce() || !gdi || !k32) return TRUE;
-        if (GetEnvironmentVariableA("BRYCEFIX_LOG", logpath, sizeof(logpath)))
+        if (GetEnvironmentVariableA("BRYCEFIX_LOG", logpath, sizeof(logpath))) {
             logf = fopen(logpath, "a");
+            snprintf(summary_path, sizeof(summary_path), "%s.summary", logpath);
+        }
         real_BitBlt = (BitBlt_t)GetProcAddress(gdi, "BitBlt");
         real_StretchBlt = (StretchBlt_t)GetProcAddress(gdi, "StretchBlt");
         real_LoadLibraryA = (LoadLibraryA_t)GetProcAddress(k32, "LoadLibraryA");
@@ -290,8 +524,48 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         real_LoadLibraryExA = (LoadLibraryExA_t)GetProcAddress(k32, "LoadLibraryExA");
         real_LoadLibraryExW = (LoadLibraryExW_t)GetProcAddress(k32, "LoadLibraryExW");
         real_GetProcAddress = (GetProcAddress_t)GetProcAddress(k32, "GetProcAddress");
+        add_hook((void **)&real_BitBlt, (void *)my_BitBlt);
+        add_hook((void **)&real_StretchBlt, (void *)my_StretchBlt);
+        add_hook((void **)&real_LoadLibraryA, (void *)my_LoadLibraryA);
+        add_hook((void **)&real_LoadLibraryW, (void *)my_LoadLibraryW);
+        add_hook((void **)&real_LoadLibraryExA, (void *)my_LoadLibraryExA);
+        add_hook((void **)&real_LoadLibraryExW, (void *)my_LoadLibraryExW);
+        add_hook((void **)&real_GetProcAddress, (void *)my_GetProcAddress);
+        {
+            HMODULE u32 = GetModuleHandleA("user32.dll");
+            real_CreateWindowExA = (CreateWindowExA_t)GetProcAddress(u32, "CreateWindowExA");
+            real_SetWindowPos = (SetWindowPos_t)GetProcAddress(u32, "SetWindowPos");
+            add_hook((void **)&real_CreateWindowExA, (void *)my_CreateWindowExA);
+            if (logf) add_hook((void **)&real_SetWindowPos, (void *)my_SetWindowPos);
+        }
+        if (logf) {
+            HMODULE u32 = GetModuleHandleA("user32.dll");
+            InitializeCriticalSection(&seen_lock);
+            t0 = GetTickCount();
+            real_GetSystemMetrics = (GetSystemMetrics_t)GetProcAddress(u32, "GetSystemMetrics");
+            real_SystemParametersInfoA = (SystemParametersInfoA_t)GetProcAddress(u32, "SystemParametersInfoA");
+            real_GetDeviceCaps = (GetDeviceCaps_t)GetProcAddress(gdi, "GetDeviceCaps");
+            real_GetWindowRect = (GetRect_t)GetProcAddress(u32, "GetWindowRect");
+            real_GetClientRect = (GetRect_t)GetProcAddress(u32, "GetClientRect");
+            real_EnumDisplaySettingsA = (EnumDisplaySettingsA_t)GetProcAddress(u32, "EnumDisplaySettingsA");
+            real_GetMonitorInfoA = (GetMonitorInfoA_t)GetProcAddress(u32, "GetMonitorInfoA");
+
+            real_MoveWindow = (MoveWindow_t)GetProcAddress(u32, "MoveWindow");
+            add_hook((void **)&real_GetSystemMetrics, (void *)my_GetSystemMetrics);
+            add_hook((void **)&real_SystemParametersInfoA, (void *)my_SystemParametersInfoA);
+            add_hook((void **)&real_GetDeviceCaps, (void *)my_GetDeviceCaps);
+            add_hook((void **)&real_GetWindowRect, (void *)my_GetWindowRect);
+            add_hook((void **)&real_GetClientRect, (void *)my_GetClientRect);
+            add_hook((void **)&real_EnumDisplaySettingsA, (void *)my_EnumDisplaySettingsA);
+            add_hook((void **)&real_GetMonitorInfoA, (void *)my_GetMonitorInfoA);
+
+            add_hook((void **)&real_MoveWindow, (void *)my_MoveWindow);
+        }
         logmsg("brycefix loaded\n");
         patch_all();
+        if (logf) CloseHandle(CreateThread(NULL, 0, summary_thread, NULL, 0, NULL));
+    } else if (reason == DLL_PROCESS_DETACH && logf) {
+        dump_seen();
     }
     return TRUE;
 }

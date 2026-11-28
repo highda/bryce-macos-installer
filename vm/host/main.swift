@@ -76,49 +76,72 @@ struct Options {
     }
 }
 
-/// Window size. The VM's display is always 640x480 (what Bryce expects, and what
-/// Wine reports to it); the window enlarges it by `pointScale`, with
-/// nearest-neighbour filtering when crisp pixels are on. On Retina, 1.5x in
-/// points is 3x in pixels, so every 0.5 step is a whole number of pixels.
+/// Bryce's screen and how large it appears. The VM's display (what Wine reports
+/// to Bryce as the screen) is chosen at every start: the usable area of the Mac
+/// screen (window title bar included) divided by the interface size, so Bryce
+/// gets as much room as the Mac offers, never less than 640x480. Bryce decides
+/// how to use it (its interface max/min mode, the document size). The window
+/// shows it enlarged by `pointScale` with nearest-neighbour filtering when crisp
+/// pixels are on. On Retina, 1.5x in points is 3x in pixels, so every 0.5 step
+/// is a whole number of pixels.
 struct Display {
-    static let base = (w: 640, h: 480)        // Bryce's fixed layout (2, 3D and 4)
-    let pointScale: CGFloat                   // window size / 640x480, in points
+    static let titleBar: CGFloat = 32
+    static let minimum = (w: 640, h: 480)
 
-    /// Largest whole-pixel scale that fits the screen (title bar included).
-    static func automaticScale(screen: NSScreen?) -> CGFloat {
-        let step = 1 / (screen?.backingScaleFactor ?? 2)
-        let f = screen?.visibleFrame.size ?? NSSize(width: 1280, height: 960)
-        let fit = min(f.width / CGFloat(base.w), (f.height - 32) / CGFloat(base.h))
-        return max(step, (fit / step).rounded(.down) * step)
+    let pointScale: CGFloat                   // interface size: points per Bryce pixel
+    let pixels: (w: Int, h: Int)              // Bryce's screen (the VM display)
+
+    /// Development: BRYCE_DISPLAY=1024x768 fixes Bryce's screen.
+    static let override: (w: Int, h: Int)? = {
+        let v = ProcessInfo.processInfo.environment["BRYCE_DISPLAY"]?.split(separator: "x").compactMap { Int($0) } ?? []
+        return v.count == 2 && v[0] >= minimum.w && v[1] >= minimum.h ? (v[0], v[1]) : nil
+    }()
+
+    static func step(_ screen: NSScreen?) -> CGFloat { 1 / (screen?.backingScaleFactor ?? 2) }
+
+    /// The room a window's content can have on this screen.
+    static func usable(_ screen: NSScreen?) -> NSSize {
+        let f = screen?.visibleFrame.size ?? NSSize(width: 1280, height: 800)
+        return NSSize(width: f.width, height: f.height - titleBar)
     }
 
-    /// Whole-pixel scales (0.5 steps on Retina) from 1x up to what fits the screen.
-    /// Whole-pixel scales (0.5 steps on Retina) from 1x up to what fits the
-    /// screen, and always up to at least 2x (larger sizes use full screen).
+    /// Bryce's screen at this interface size (width a multiple of 8, as X uses).
+    static func bryceScreen(scale: CGFloat, screen: NSScreen?) -> (w: Int, h: Int) {
+        if let o = override { return o }
+        let u = usable(screen)
+        return (max(minimum.w, Int(u.width / scale) / 8 * 8), max(minimum.h, Int(u.height / scale) / 2 * 2))
+    }
+
+    /// Interface sizes (0.5 steps on Retina) that still give Bryce at least 640x480.
     static func scaleChoices(screen: NSScreen?) -> [CGFloat] {
-        let step = 1 / (screen?.backingScaleFactor ?? 2)
-        let top = max(automaticScale(screen: screen), 2)
-        return stride(from: max(1, step), through: top, by: step).map { $0 }
+        let st = step(screen), u = usable(screen)
+        let top = max(1, min(u.width / CGFloat(minimum.w), u.height / CGFloat(minimum.h)))
+        return stride(from: max(1, st), through: top, by: st).map { $0 }
     }
 
-    /// True if a window of this scale (title bar included) fits on the screen.
-    static func fitsInWindow(_ scale: CGFloat, screen: NSScreen?) -> Bool {
-        let f = screen?.visibleFrame.size ?? NSSize(width: 1280, height: 960)
-        return CGFloat(base.w) * scale <= f.width && CGFloat(base.h) * scale + 32 <= f.height
+    /// The largest interface size that still gives Bryce at least 800x600.
+    static func automaticScale(screen: NSScreen?) -> CGFloat {
+        let u = usable(screen)
+        return scaleChoices(screen: screen).last { u.width / $0 >= 800 && u.height / $0 >= 600 } ?? 1
+    }
+
+    /// True if a window of this size (title bar included) fits on the screen.
+    static func fitsInWindow(_ size: NSSize, screen: NSScreen?) -> Bool {
+        let u = usable(screen)
+        return size.width <= u.width && size.height <= u.height
     }
 
     init(screen: NSScreen?) {
-        let backing = screen?.backingScaleFactor ?? 2
-        let step = 1 / backing
+        let st = Display.step(screen)
         if let v = Prefs.scale {
-            pointScale = max(step, (CGFloat(v) / step).rounded() * step)
+            pointScale = max(st, (CGFloat(v) / st).rounded() * st)
         } else {
             pointScale = Display.automaticScale(screen: screen)
         }
+        pixels = Display.bryceScreen(scale: pointScale, screen: screen)
     }
 
-    var pixels: (w: Int, h: Int) { Display.base }
-    var points: NSSize { NSSize(width: CGFloat(Display.base.w) * pointScale, height: CGFloat(Display.base.h) * pointScale) }
+    var points: NSSize { NSSize(width: CGFloat(pixels.w) * pointScale, height: CGFloat(pixels.h) * pointScale) }
 }
 
 /// Maps the current macOS keyboard layout to an XKB layout[:variant] for the VM.
@@ -357,8 +380,8 @@ func makeConfiguration(_ o: Options, display: Display, control: Pipe, fromGuest:
 }
 
 /// Holds the VM view: at a fixed size in a window, and in full screen as large
-/// as fits while keeping Bryce's 4:3 shape (black bars at the sides on wide
-/// screens), on whole device pixels.
+/// as fits while keeping the shape of Bryce's screen (black bars where the Mac
+/// screen's shape differs), on whole device pixels.
 final class BryceContainer: NSView {
     var windowSize = NSSize(width: 640, height: 480)
     var fillsScreen = false { didSet { needsLayout = true; layoutVM() } }
@@ -370,9 +393,10 @@ final class BryceContainer: NSView {
         guard let v = subviews.first else { return }
         var size = windowSize
         if fillsScreen {
-            let k = min(bounds.width / 640, bounds.height / 480)
+            let (bw, bh) = (windowSize.width, windowSize.height)
+            let k = min(bounds.width / bw, bounds.height / bh)
             let px = window?.backingScaleFactor ?? 2
-            size = NSSize(width: (640 * k * px).rounded(.down) / px, height: (480 * k * px).rounded(.down) / px)
+            size = NSSize(width: (bw * k * px).rounded(.down) / px, height: (bh * k * px).rounded(.down) / px)
         }
         let f = NSRect(x: ((bounds.width - size.width) / 2 * 2).rounded() / 2,
                        y: ((bounds.height - size.height) / 2 * 2).rounded() / 2,
@@ -568,7 +592,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, VZVi
         w.makeFirstResponder(view)
         window = w
         NSApp.activate(ignoringOtherApps: true)
-        if !Display.fitsInWindow(display.pointScale, screen: NSScreen.main) {
+        if !Display.fitsInWindow(size, screen: NSScreen.main) {
             // The window is larger than the screen: full screen needs it to be
             // allowed to shrink to the screen first.
             w.contentMinSize = NSSize(width: 320, height: 240)
